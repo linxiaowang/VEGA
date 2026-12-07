@@ -121,6 +121,7 @@ export function subscribeBinanceLive(options: {
     };
 
     socket.onmessage = (event) => {
+      if (disposed) return;
       gotMessage = true;
       options.onStatus?.("live");
       const parsed = parseCombinedMessage(String(event.data));

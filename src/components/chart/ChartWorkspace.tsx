@@ -2,11 +2,41 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { subscribeBinanceLive } from "@/lib/binance-ws";
 import { analyzeSignals } from "@/lib/signals";
 import type { Candle, MarketKind, Quote, Ticker, Timeframe } from "@/lib/types";
 import { cn, formatCompact, formatPercent, formatPrice, formatSigned } from "@/lib/format";
+
+const TIMEFRAME_SECONDS: Record<Timeframe, number> = {
+  "1m": 60,
+  "5m": 300,
+  "15m": 900,
+  "1h": 3600,
+  "4h": 14400,
+  "1d": 86400,
+  "1w": 604800,
+};
+
+/** 实时 K 线合并：拒绝跨周期/断层的孤立蜡烛，避免图上出现大空洞 */
+function mergeLiveCandle(
+  prev: Candle[],
+  candle: Candle,
+  timeframe: Timeframe,
+): Candle[] {
+  if (!prev.length) return prev;
+  const last = prev[prev.length - 1];
+  if (candle.time === last.time) {
+    return [...prev.slice(0, -1), candle];
+  }
+  if (candle.time > last.time) {
+    const step = TIMEFRAME_SECONDS[timeframe];
+    // 允许少量缺棒（网络抖动）；过大则视为错接旧序列，丢弃
+    if (candle.time - last.time > step * 5) return prev;
+    return [...prev, candle];
+  }
+  return prev;
+}
 
 const PriceChart = dynamic(
   () => import("./PriceChart").then((mod) => mod.PriceChart),
@@ -45,6 +75,10 @@ export function ChartWorkspace({
   const [liveStatus, setLiveStatus] = useState<
     "connecting" | "live" | "reconnecting" | "error" | "idle"
   >("idle");
+  const seriesKey = `${market}|${symbol}|${timeframe}`;
+  const seriesGenRef = useRef(0);
+  const activeSeriesKeyRef = useRef(seriesKey);
+  activeSeriesKeyRef.current = seriesKey;
 
   useEffect(() => {
     let cancelled = false;
@@ -76,29 +110,42 @@ export function ChartWorkspace({
     };
   }, [market, symbol]);
 
+  // 先于 useEffect 清掉旧序列并进入 loading，避免 WS 抢先把新周期蜡烛接到旧数据上
+  useLayoutEffect(() => {
+    seriesGenRef.current += 1;
+    setLoading(true);
+    setLiveStatus("idle");
+    setCandles([]);
+    setDataVersion((version) => version + 1);
+  }, [market, symbol, timeframe]);
+
   useEffect(() => {
+    const gen = seriesGenRef.current;
+    const key = seriesKey;
     let cancelled = false;
 
     async function loadCandles() {
-      setLoading(true);
-      setLiveStatus("idle");
       try {
         const res = await fetch(
           `/api/klines?market=${market}&symbol=${encodeURIComponent(symbol)}&timeframe=${timeframe}`,
         );
         const data = await res.json();
         if (!res.ok) throw new Error(data.error ?? "K线加载失败");
-        if (cancelled) return;
+        if (cancelled || gen !== seriesGenRef.current || activeSeriesKeyRef.current !== key) {
+          return;
+        }
         setCandles(data.candles ?? []);
         setDataVersion((version) => version + 1);
         setError(null);
       } catch (err) {
-        if (!cancelled) {
+        if (!cancelled && gen === seriesGenRef.current) {
           setError(err instanceof Error ? err.message : "K线加载失败");
           setCandles([]);
         }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && gen === seriesGenRef.current) {
+          setLoading(false);
+        }
       }
     }
 
@@ -106,11 +153,16 @@ export function ChartWorkspace({
     return () => {
       cancelled = true;
     };
-  }, [market, symbol, timeframe]);
+  }, [market, symbol, timeframe, seriesKey]);
 
-  // 币安 WebSocket：实时刷新当前 K 线 + 最新价
+  const hasCandleData = candles.length > 0;
+
+  // 币安 WebSocket：仅在当前周期 REST 数据就绪后订阅
   useEffect(() => {
-    if (loading) return;
+    if (loading || !hasCandleData) return;
+
+    const key = seriesKey;
+    const gen = seriesGenRef.current;
 
     const unsubscribe = subscribeBinanceLive({
       market,
@@ -118,6 +170,7 @@ export function ChartWorkspace({
       timeframe,
       onStatus: setLiveStatus,
       onTicker: (price) => {
+        if (activeSeriesKeyRef.current !== key || gen !== seriesGenRef.current) return;
         setQuote((prev) => {
           if (!prev) return prev;
           const previousClose = prev.previousClose ?? prev.price;
@@ -136,18 +189,13 @@ export function ChartWorkspace({
         );
       },
       onKline: ({ candle }) => {
-        setCandles((prev) => {
-          if (!prev.length) return [candle];
-          const last = prev[prev.length - 1];
-          if (candle.time > last.time) return [...prev, candle];
-          if (candle.time === last.time) return [...prev.slice(0, -1), candle];
-          return prev;
-        });
+        if (activeSeriesKeyRef.current !== key || gen !== seriesGenRef.current) return;
+        setCandles((prev) => mergeLiveCandle(prev, candle, timeframe));
       },
     });
 
     return unsubscribe;
-  }, [market, symbol, timeframe, loading]);
+  }, [market, symbol, timeframe, seriesKey, loading, hasCandleData]);
 
   const up = (quote?.changePercent ?? 0) >= 0;
 

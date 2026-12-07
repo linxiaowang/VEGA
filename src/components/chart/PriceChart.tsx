@@ -7,6 +7,7 @@ import {
   CrosshairMode,
   HistogramSeries,
   LineSeries,
+  TickMarkType,
   createChart,
   createSeriesMarkers,
   type IChartApi,
@@ -14,6 +15,7 @@ import {
   type ISeriesApi,
   type ISeriesMarkersPluginApi,
   type SeriesMarker,
+  type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { Candle } from "@/lib/types";
@@ -24,6 +26,69 @@ type IndicatorKey = "ma20" | "ma50" | "ema12" | "volume";
 
 const VISIBLE_CANDLES = 120;
 const MAX_SIGNAL_MARKERS = 3;
+const BEIJING_TZ = "Asia/Shanghai";
+
+function toDate(time: Time): Date | null {
+  if (typeof time === "number") return new Date(time * 1000);
+  if (typeof time === "string") {
+    const date = new Date(time);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  if (time && typeof time === "object" && "year" in time) {
+    return new Date(Date.UTC(time.year, time.month - 1, time.day));
+  }
+  return null;
+}
+
+function formatBeijingTick(time: Time, tickMarkType: TickMarkType): string | null {
+  const date = toDate(time);
+  if (!date) return null;
+
+  const base: Intl.DateTimeFormatOptions = { timeZone: BEIJING_TZ };
+  switch (tickMarkType) {
+    case TickMarkType.Year:
+      return new Intl.DateTimeFormat("zh-CN", { ...base, year: "numeric" }).format(date);
+    case TickMarkType.Month:
+      return new Intl.DateTimeFormat("zh-CN", { ...base, year: "2-digit", month: "2-digit" }).format(
+        date,
+      );
+    case TickMarkType.DayOfMonth:
+      return new Intl.DateTimeFormat("zh-CN", { ...base, month: "2-digit", day: "2-digit" }).format(
+        date,
+      );
+    case TickMarkType.Time:
+      return new Intl.DateTimeFormat("zh-CN", {
+        ...base,
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).format(date);
+    case TickMarkType.TimeWithSeconds:
+      return new Intl.DateTimeFormat("zh-CN", {
+        ...base,
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hourCycle: "h23",
+      }).format(date);
+    default:
+      return null;
+  }
+}
+
+function formatBeijingCrosshair(time: Time): string {
+  const date = toDate(time);
+  if (!date) return "";
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: BEIJING_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(date);
+}
 
 function applyIndicators(
   candles: Candle[],
@@ -114,6 +179,8 @@ export function PriceChart({
   const markersRef = useRef<ISeriesMarkersPluginApi<UTCTimestamp> | null>(null);
   const levelLinesRef = useRef<IPriceLine[]>([]);
   const lastVersionRef = useRef<number>(-1);
+  const lastCountRef = useRef<number>(0);
+  const lastTimeRef = useRef<number | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -125,6 +192,10 @@ export function PriceChart({
         background: { type: ColorType.Solid, color: "transparent" },
         textColor: "#8B9BB0",
         fontFamily: "var(--font-mono), ui-monospace, monospace",
+      },
+      localization: {
+        locale: "zh-CN",
+        timeFormatter: formatBeijingCrosshair,
       },
       grid: {
         vertLines: { color: "rgba(36, 48, 65, 0.55)" },
@@ -142,6 +213,7 @@ export function PriceChart({
         borderColor: "#243041",
         timeVisible: true,
         secondsVisible: false,
+        tickMarkFormatter: formatBeijingTick,
       },
     });
 
@@ -215,6 +287,8 @@ export function PriceChart({
   useEffect(() => {
     if (!candleSeriesRef.current || dataVersion === lastVersionRef.current) return;
     lastVersionRef.current = dataVersion;
+    lastCountRef.current = candles.length;
+    lastTimeRef.current = candles.at(-1)?.time ?? null;
 
     candleSeriesRef.current.setData(
       candles.map((c) => ({
@@ -234,7 +308,7 @@ export function PriceChart({
     });
 
     const timeScale = chartRef.current?.timeScale();
-    if (timeScale) {
+    if (timeScale && candles.length) {
       const from = Math.max(0, candles.length - VISIBLE_CANDLES);
       timeScale.setVisibleLogicalRange({ from, to: candles.length - 1 });
     }
@@ -245,13 +319,37 @@ export function PriceChart({
     if (dataVersion !== lastVersionRef.current) return;
 
     const last = candles[candles.length - 1];
-    candleSeriesRef.current.update({
-      time: last.time as UTCTimestamp,
-      open: last.open,
-      high: last.high,
-      low: last.low,
-      close: last.close,
-    });
+    const prevCount = lastCountRef.current;
+    const prevTime = lastTimeRef.current;
+    const countDelta = candles.length - prevCount;
+    // 仅末棒更新或顺延一根时用 update；序列被整段替换/错接时改走 setData
+    const incremental =
+      (countDelta === 0 && last.time === prevTime) ||
+      (countDelta === 1 && prevTime !== null && last.time >= prevTime);
+
+    if (!incremental) {
+      lastCountRef.current = candles.length;
+      lastTimeRef.current = last.time;
+      candleSeriesRef.current.setData(
+        candles.map((c) => ({
+          time: c.time as UTCTimestamp,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+        })),
+      );
+    } else {
+      lastCountRef.current = candles.length;
+      lastTimeRef.current = last.time;
+      candleSeriesRef.current.update({
+        time: last.time as UTCTimestamp,
+        open: last.open,
+        high: last.high,
+        low: last.low,
+        close: last.close,
+      });
+    }
 
     applyIndicators(candles, indicators, {
       volume: volumeSeriesRef.current,
